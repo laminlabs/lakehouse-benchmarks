@@ -102,6 +102,17 @@ def summarize(samples: pd.DataFrame) -> pd.DataFrame:
                 **{key: group[key].iloc[0] for key in provenance},
                 **component_summary(group),
                 **{
+                    key: group[key].iloc[0]
+                    for key in (
+                        "query_status",
+                        "failure_count",
+                        "requested_repetitions",
+                        "aggregation",
+                        "result_format",
+                    )
+                    if key in group
+                },
+                **{
                     f"first_{key}": value
                     for key, value in component_summary(first).items()
                 },
@@ -196,7 +207,10 @@ def analyze(run_record):
             "it is not PostgreSQL-only execution time. Outside-execute time is total latency minus "
             "execute time for the same repetition and includes fetching, Python processing and "
             "instrumentation overhead. It is not a CPU-time measurement. "
-            "All calls, including the first, contribute to stacked means. Component means add to "
+            "Successful attempts contribute to stacked means. Failed attempts and retry waits are "
+            "excluded; query_status, failure_count and requested_repetitions show partial coverage. "
+            "Queries with no successful attempts appear only in the observation status/error tables. "
+            "Retries may warm caches before a successful repetition. Component means add to "
             "mean total latency; medians and p95s are reported independently and must not be stacked. "
             "Percentages are summed component durations divided by summed total duration, not an "
             "average of per-call percentages. First-call and warm-call statistics are separate columns. "

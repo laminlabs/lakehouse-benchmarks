@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import statistics
 import subprocess
 import sys
 import time
@@ -20,7 +21,8 @@ if str(ROOT) not in sys.path:
 
 import lamindb as ln
 import pandas as pd
-from django.db import OperationalError, transaction
+from django.db import OperationalError, connections, transaction
+from django.db.models import F, QuerySet
 
 from benchmarks.config import (
     LOAD_INSTANCE,
@@ -31,8 +33,8 @@ from benchmarks.config import (
 )
 from benchmarks.measurements import load_measurements, results_dir, write_measurement
 from benchmarks.observations import child_arguments, observation, write_run_information
-from benchmarks.timing import rows_from_timed, time_calls
 from experiments.record_scalability.explain_report import render_explain_report
+from experiments.record_scalability.notes import observation_notes
 from experiments.record_scalability.observe import (
     BUFFER_FIELDS,
     EVENTS_TABLE,
@@ -50,22 +52,36 @@ from experiments.record_scalability.query_parameters import (
     parse_timestamp,
     query_parameters,
 )
+from experiments.record_scalability.query_timing import (
+    ERROR_COLUMNS,
+    MAX_FAILURES,
+    STATUS_COLUMNS,
+    TIMING_COLUMNS,
+    error_details,
+    time_query,
+)
 from experiments.record_scalability.workload import workload_parameters
 
 # Retain the stored record prefix so existing populations can still be resumed.
 NAME_PREFIX = "experiment_002"
 NAME_FIELD = "__lamindb_record_name__"
 BATCH_SIZE = 1000
-MAX_BATCH_ATTEMPTS = 3
-RETRYABLE_SQLSTATES = {"40001", "40P01", "55P03"}
 SUPPLIERS = [f"supplier_{i:02d}" for i in range(10)]
 LOOKUPS = (
     ("uid_lookup", False),
     ("uid_with_features", False),
+    ("uid_with_features_atomic", False),
+    ("uid_with_features_raw", False),
     ("uid_batch_with_features", True),
 )
-RECENT_QUERIES = ("recent_by_treatment_started_at", "recent_by_created_at")
+RECENT_QUERIES = (
+    "recent_by_treatment_started_at",
+    "recent_by_created_at",
+    "recent_by_extra_data_treatment_started_at",
+)
+FILTER_QUERIES = ("interventions_by_protocol", "interventions_by_treatment_window")
 GENE_QUERY = "interventions_by_gene"
+JOIN_QUERY = "interventions_by_gene_join"
 COHORT_QUERY = "interventions_by_gene_protocol_time"
 RECENT_LIMIT = 100
 TIMESTAMP_DTYPE = pd.DatetimeTZDtype(unit="ns", tz="UTC")
@@ -117,71 +133,106 @@ def query_at(params):
     sampled_by_query = {
         **{name: batch if is_batch else single for name, is_batch in LOOKUPS},
         **{name: [] for name in RECENT_QUERIES},
+        **{name: [] for name in FILTER_QUERIES},
         GENE_QUERY: [],
+        JOIN_QUERY: [],
         COHORT_QUERY: [],
     }
+    all_samples, all_errors, statuses = [], [], []
     for query_name, sampled in sampled_by_query.items():
-        sql_samples = []
+        metadata = {
+            "measurement_kind": "lookup",
+            "query_name": query_name,
+            "name_prefix": prefix,
+            "n_rows": n_rows,
+            "n_uids": len(sampled),
+            "sampled_uids": json.dumps(sampled),
+            **_query_metadata(query_name, gene, query_settings),
+            **workload,
+        }
 
-        def measured_lookup(
-            query_name=query_name, sampled=sampled, sql_samples=sql_samples
-        ):
-            value, stats = profile_lookup(
-                lambda: _lookup(
-                    query_name,
-                    sampled,
-                    **lookup_context,
-                )
+        def checkpoint(samples, errors, status, metadata=metadata):
+            _write_query_results(
+                all_samples + [{**metadata, **row} for row in samples],
+                all_errors + [{**metadata, **row} for row in errors],
+                statuses + [{**metadata, **status}],
             )
-            sql_samples.append(stats)
-            return value
 
-        timed = time_calls(measured_lookup, repetitions)
-        rows = [
-            {**row, **stats}
-            for row, stats in zip(rows_from_timed(timed), sql_samples, strict=True)
-        ]
-        print(
-            f"query {query_name} n_uids={len(sampled)} "
-            f"rows={timed['last_value']} median={timed['latency_median_ms']} ms "
-            f"({repetitions} reps)"
-        )
-        written = write_measurement(
+        samples, errors, status = time_query(
             query_name,
-            rows,
-            columns=(
-                "repetition",
-                "latency_ms",
-                "value",
-                "sql_execute_count",
-                "sql_execute_ms",
+            lambda query_name=query_name, sampled=sampled: _lookup(
+                query_name, sampled, **lookup_context
             ),
-            key=f"benchmarks/measurements/{NAME_PREFIX}/{query_name}.parquet",
-            description=f"Timed {query_name} of intervention records named {prefix}*",
-            features={
-                "measurement_kind": "lookup",
-                "query_name": query_name,
-                "name_prefix": prefix,
-                "n_rows": n_rows,
-                "n_uids": len(sampled),
-                "sampled_uids": json.dumps(sampled),
-                **_query_metadata(query_name, gene, query_settings),
-                **workload,
-            },
+            repetitions,
+            profile=profile_lookup,
+            checkpoint=checkpoint,
+            recover=lambda: connections[
+                ln.Record.objects.db
+            ].close_if_unusable_or_obsolete(),
+        )
+        all_samples.extend({**metadata, **row} for row in samples)
+        all_errors.extend({**metadata, **row} for row in errors)
+        statuses.append({**metadata, **status})
+        median = (
+            statistics.median(row["latency_ms"] for row in samples) if samples else None
         )
         print(
-            "measurement not saved; results directory is unset"
-            if written is None
-            else f"measurement written: {written.name}"
+            f"query {query_name} status={status['status']} "
+            f"successful_repetitions={len(samples)}/{repetitions} "
+            f"failures={len(errors)} median={median} ms",
+            flush=True,
         )
     _record_explain(
         sampled_by_query,
         n_rows,
         prefix,
         workload,
+        skipped_queries={
+            row["query_name"] for row in statuses if row["status"] == "skipped"
+        },
         **lookup_context,
     )
     _record_database(n_rows, prefix)
+    return statuses
+
+
+def _write_query_results(samples, errors, statuses):
+    """Checkpoint successful timings, error attempts and coverage separately."""
+    for name, rows, base_columns, description in (
+        (
+            "query_timings",
+            samples,
+            TIMING_COLUMNS,
+            "Successful query attempts by query and repetition",
+        ),
+        (
+            "query_errors",
+            errors,
+            ERROR_COLUMNS,
+            "Failed query attempts, reasons and retry waits",
+        ),
+        (
+            "query_status",
+            statuses,
+            STATUS_COLUMNS,
+            "Query completion and skip status at this milestone",
+        ),
+    ):
+        rows = [
+            {**row, "measurement_kind": "lookup" if name == "query_timings" else name}
+            for row in rows
+        ]
+        columns = tuple(
+            dict.fromkeys([*base_columns, *(key for row in rows for key in row)])
+        )
+        write_measurement(
+            name,
+            rows,
+            columns=columns,
+            key=f"benchmarks/measurements/{NAME_PREFIX}/{name}.parquet",
+            description=description,
+            features={},
+        )
 
 
 def analyze_populated_tables() -> None:
@@ -249,6 +300,8 @@ def _insert_rows(
                 succeeded = True
             finally:
                 batch_seconds = time.perf_counter() - batch_started
+                failures = [attempt for attempt in attempts if not attempt["succeeded"]]
+                last_failure = failures[-1] if failures else {}
                 batches.append(
                     {
                         "repetition": len(batches) + 1,
@@ -262,15 +315,19 @@ def _insert_rows(
                         + (count if succeeded else 0),
                         "retry_count": max(len(attempts) - 1, 0),
                         "attempt_count": len(attempts),
+                        "failure_count": len(failures),
                         "save_ms": round(sum(a["save_ms"] for a in attempts), 3),
                         "retry_wait_ms": sum(a["retry_wait_ms"] for a in attempts),
                         "succeeded": succeeded,
-                        "sqlstate": attempts[-1]["sqlstate"] if attempts else "",
+                        "sqlstate": last_failure.get("sqlstate", ""),
+                        "last_error_type": last_failure.get("error_type", ""),
+                        "last_error_message": last_failure.get("error_message", ""),
+                        "attempts_json": json.dumps(attempts),
                     }
                 )
             created += count
     finally:
-        # The runner uploads these diagnostics even if a batch exhausts retries.
+        # Failed observations retain these diagnostics in the .pending directory.
         if batches:
             write_measurement(
                 "insert_batches",
@@ -462,33 +519,58 @@ def _save_batch(
     rows: list[dict],
     attempts: list[dict],
 ) -> None:
-    frame = pd.DataFrame(rows)
-    for attempt in range(1, MAX_BATCH_ATTEMPTS + 1):
+    """Retry the same batch after rollback, retaining every failure's reason."""
+    max_attempts = MAX_FAILURES
+    for attempt in range(1, max_attempts + 1):
         started = time.perf_counter()
         retry_delay = 0
-        sqlstate = ""
+        outcome = {
+            "attempt": attempt,
+            "succeeded": False,
+            "sqlstate": "",
+            "error_type": "",
+            "error_message": "",
+        }
         try:
             with transaction.atomic(using=intervention._state.db):
-                ln.Record.from_dataframe(frame, type=intervention).save()
+                # Rebuild after rollback: model instances can retain assigned IDs.
+                records = ln.Record.from_dataframe(
+                    pd.DataFrame(rows), type=intervention
+                ).save()
+                # The batch importer accepts feature values, not native extra_data.
+                # Keep this update in the same transaction and insertion timer.
+                for record, row in zip(records, rows, strict=True):
+                    record.extra_data = {
+                        **(record.extra_data or {}),
+                        "treatment_started_at": row["treatment_started_at"].isoformat(),
+                    }
+                ln.Record.objects.using(intervention._state.db).bulk_update(
+                    records, ["extra_data"], batch_size=BATCH_SIZE
+                )
+            outcome["succeeded"] = True
             return
-        except OperationalError as error:
-            cause = error.__cause__
-            sqlstate = (
-                getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None) or ""
+        except Exception as error:
+            outcome.update(error_details(error))
+            print(
+                f"[warn] batch save attempt {attempt}/{max_attempts} failed: "
+                f"{outcome['error_type']}: {error} "
+                f"(SQLSTATE {outcome['sqlstate'] or 'unavailable'})",
+                flush=True,
             )
-            if sqlstate not in RETRYABLE_SQLSTATES or attempt == MAX_BATCH_ATTEMPTS:
+            if attempt == max_attempts:
                 raise
             retry_delay = 2 ** (attempt - 1)
             print(
-                f"[warn] batch save failed ({sqlstate}); "
-                f"retrying in {retry_delay}s (attempt {attempt + 1}/{MAX_BATCH_ATTEMPTS})"
+                f"Retrying the same batch in {retry_delay}s "
+                f"(attempt {attempt + 1}/{max_attempts})",
+                flush=True,
             )
         finally:
             attempts.append(
                 {
+                    **outcome,
                     "save_ms": (time.perf_counter() - started) * 1000,
                     "retry_wait_ms": retry_delay * 1000,
-                    "sqlstate": sqlstate,
                 }
             )
         if retry_delay:
@@ -497,19 +579,44 @@ def _save_batch(
 
 def _query_metadata(query_name, gene, query_settings):
     """Keep filters and limits identical in timing tables and diagnostics."""
+    if query_name == "uid_with_features_atomic":
+        return {"atomic": True, "include_features": True}
+    if query_name == "uid_with_features_raw":
+        return {"feature_scope": "scalar_json", "result_format": "tuples"}
+    if query_name in FILTER_QUERIES:
+        keys = (
+            ("query_protocol",)
+            if query_name == "interventions_by_protocol"
+            else ("query_treatment_start", "query_treatment_end")
+        )
+        return {
+            "aggregation": "count",
+            "result_format": "scalar",
+            "include_features": False,
+            **{key: query_settings[key] for key in keys},
+        }
     if query_name in RECENT_QUERIES:
         return {
             "result_limit": RECENT_LIMIT,
-            "order_by": query_name.removeprefix("recent_by_"),
+            "order_by": (
+                "extra_data__treatment_started_at"
+                if query_name == "recent_by_extra_data_treatment_started_at"
+                else query_name.removeprefix("recent_by_")
+            ),
         }
-    if query_name not in (GENE_QUERY, COHORT_QUERY):
+    if query_name not in (GENE_QUERY, JOIN_QUERY, COHORT_QUERY):
         return {}
-    metadata = {"result_limit": RECENT_LIMIT, "order_by": "created_at"}
+    metadata = {
+        "aggregation": "count",
+        "result_format": "scalar",
+        "include_features": False,
+    }
     if gene is not None:
         metadata.update(query_gene=gene.name, query_gene_uid=gene.uid)
+    if query_name == JOIN_QUERY:
+        metadata.update(query_api="django")
     if query_name == COHORT_QUERY:
         metadata.update(query_settings or {})
-        metadata.update(order_by="treatment_started_at", include_features=True)
     return metadata
 
 
@@ -518,10 +625,23 @@ def _record_explain(
     n_rows: int,
     prefix: str,
     workload: dict[str, int],
+    skipped_queries=None,
     **lookup_context,
 ) -> None:
     reports, rows = [], []
     for query_name, sampled in sampled_by_query.items():
+        report = {"query_name": query_name}
+        if query_name == "uid_with_features_raw":
+            report["raw_sql"] = _raw_uid_features_sql()
+        if query_name in (skipped_queries or set()):
+            reports.append(
+                {
+                    **report,
+                    "skipped": True,
+                    "error": "Skipped after five timed-query failures; no diagnostic replay was attempted.",
+                }
+            )
+            continue
         try:
             facts = explain_lookup(
                 query_name,
@@ -534,7 +654,7 @@ def _record_explain(
             )
         except (OperationalError, ValueError, RuntimeError) as error:
             print(f"[warn] explain {query_name} failed: {error}")
-            reports.append({"query_name": query_name, "error": str(error)})
+            reports.append({**report, "error": str(error)})
             continue
         metadata = _query_metadata(
             query_name,
@@ -543,7 +663,7 @@ def _record_explain(
         )
         reports.append(
             {
-                "query_name": query_name,
+                **report,
                 "statements": facts["statements"],
                 "parameters": metadata,
             }
@@ -564,15 +684,26 @@ def _record_explain(
             **dict.fromkeys(
                 (
                     "result_limit",
+                    "aggregation",
                     "order_by",
                     "query_gene",
                     "query_gene_uid",
                     "query_protocol",
                     "query_treatment_start",
                     "query_treatment_end",
+                    "feature_scope",
+                    "result_format",
+                    "query_api",
                 )
             ),
-            "include_features": query_name == COHORT_QUERY,
+            "atomic": query_name == "uid_with_features_atomic",
+            "include_features": query_name
+            in {
+                "uid_with_features",
+                "uid_with_features_atomic",
+                "uid_with_features_raw",
+                "uid_batch_with_features",
+            },
             **metadata,
             "sampled_uids": json.dumps(sampled),
             **{key: facts[key] for key in BUFFER_FIELDS},
@@ -593,6 +724,7 @@ def _record_explain(
                 "planning_time_ms": facts["planning_time_ms"],
                 "sql": facts["sql"],
                 "explain_analyze": facts["explain_analyze"],
+                "explain_text": facts["explain_text"],
                 "statements_json": json.dumps(facts["statements"]),
             }
         )
@@ -716,12 +848,47 @@ def _lookup(
     query_settings=None,
     query_bounds=None,
 ) -> int:
+    if query_name == "uid_with_features_atomic":
+        with transaction.atomic(using=ln.Record.objects.db):
+            return _lookup("uid_with_features", uids)
+    if query_name == "uid_with_features_raw":
+        with connections[ln.Record.objects.db].cursor() as cursor:
+            cursor.execute(_raw_uid_features_sql(), [uids[0]])
+            values = cursor.fetchall()
+        # SQL returns one row per scalar feature; report the number of records.
+        return len({row[0] for row in values})
+    if query_name in FILTER_QUERIES:
+        if intervention is None or query_settings is None or query_bounds is None:
+            raise ValueError(
+                "Filter queries require the intervention type and query settings"
+            )
+        query = ln.Record.filter(type=intervention, is_type=False)
+        if query_name == "interventions_by_protocol":
+            query = query.filter(protocol=query_settings["query_protocol"])
+        else:
+            start, end = query_bounds
+            query = query.filter(
+                treatment_started_at__gte=start, treatment_started_at__lt=end
+            )
+        return query.order_by().count()
+    if query_name == JOIN_QUERY:
+        if intervention is None or gene is None or gene_feature is None:
+            raise ValueError(
+                "The Django join requires the intervention type, gene and feature"
+            )
+        # Use Django directly, avoiding Lamin's feature-filter rewriting and export.
+        query = QuerySet(model=ln.Record, using=ln.Record.objects.db).filter(
+            type=intervention,
+            is_type=False,
+            values_record__feature=gene_feature,
+            values_record__value=gene,
+        )
+        return query.order_by().count()
     if query_name == COHORT_QUERY:
         if any(
             value is None
             for value in (
                 intervention,
-                timestamp_feature,
                 gene,
                 gene_feature,
                 query_settings,
@@ -729,10 +896,10 @@ def _lookup(
             )
         ):
             raise ValueError(
-                "The cohort query requires its type, timestamp feature, gene and query settings"
+                "The cohort count requires its type, gene and query settings"
             )
         start, end = query_bounds
-        cohort = (
+        return (
             ln.Record.filter(type=intervention, is_type=False)
             .filter(
                 gene_feature == gene,
@@ -740,39 +907,32 @@ def _lookup(
                 treatment_started_at__gte=start,
                 treatment_started_at__lt=end,
             )
-            .order_by(-timestamp_feature, "-uid")
+            .order_by()
+            .count()
         )
-        # Bound selection before feature export: the SDK cannot export a sliced RecordSet.
-        selected_uids = list(cohort.values_list("uid", flat=True)[:RECENT_LIMIT])
-        frame = (
-            ln.Record.filter(uid__in=selected_uids)
-            .order_by(-timestamp_feature, "-uid")
-            .to_dataframe(include="features")
-        )
-        return len(frame)
     if query_name == GENE_QUERY:
         if intervention is None or gene is None or gene_feature is None:
-            raise ValueError(
-                "The gene query requires the intervention type, target gene and gene feature"
-            )
-        return len(
-            list(
-                ln.Record.filter(type=intervention, is_type=False)
-                .filter(gene_feature == gene)
-                .order_by("-created_at", "-uid")[:RECENT_LIMIT]
-            )
+            raise ValueError("The gene count requires its type, gene and feature")
+        return (
+            ln.Record.filter(type=intervention, is_type=False)
+            .filter(gene_feature == gene)
+            .order_by()
+            .count()
         )
     if query_name in RECENT_QUERIES:
-        if intervention is None or timestamp_feature is None:
+        if intervention is None or (
+            query_name == "recent_by_treatment_started_at" and timestamp_feature is None
+        ):
             raise ValueError(
                 "Recent-record queries require the intervention type and timestamp feature"
             )
         query = ln.Record.filter(type=intervention, is_type=False)
-        order = (
-            -timestamp_feature
-            if query_name == "recent_by_treatment_started_at"
-            else "-created_at"
-        )
+        if query_name == "recent_by_treatment_started_at":
+            order = -timestamp_feature
+        elif query_name == "recent_by_extra_data_treatment_started_at":
+            order = "-extra_data__treatment_started_at"
+        else:
+            order = "-created_at"
         return len(list(query.order_by(order, "-uid")[:RECENT_LIMIT]))
     if query_name == "uid_batch_with_features":
         frame = ln.Record.filter(uid__in=uids).to_dataframe(include="features")
@@ -780,8 +940,43 @@ def _lookup(
     query = ln.Record.filter(uid=uids[0])
     if query_name == "uid_lookup":
         return 0 if query.one_or_none() is None else 1
-    frame = query.to_dataframe(include="features")
-    return len(frame)
+    if query_name == "uid_with_features":
+        frame = query.to_dataframe(include="features")
+        return len(frame)
+    raise ValueError(f"Unknown query: {query_name}")
+
+
+def _raw_uid_features_sql() -> str:
+    """Minimal scalar-feature lookup for the installed LaminDB schema.
+
+    RecordJson stores JSON inline, unlike ArtifactJsonValue's JsonValue relation.
+    Feature supplies the names; record-valued features are deliberately excluded.
+    """
+    record_json = ln.Record._meta.get_field("values_json").related_model
+    quote = connections[ln.Record.objects.db].ops.quote_name
+    return (
+        "SELECT r.uid, f.name, rj.value "
+        f"FROM {quote(ln.Record._meta.db_table)} r "
+        f"JOIN {quote(record_json._meta.db_table)} rj ON rj.record_id = r.id "
+        f"JOIN {quote(ln.Feature._meta.db_table)} f ON f.id = rj.feature_id "
+        "WHERE r.uid = %s"
+    )
+
+
+def _validate_treatment_timestamps(intervention, timestamp_feature, n_records):
+    """Reject older or mixed populations before measuring the JSON-key sort."""
+    matching = ln.Record.filter(
+        type=intervention,
+        is_type=False,
+        values_json__feature=timestamp_feature,
+        extra_data__treatment_started_at=F("values_json__value"),
+    ).count()
+    if matching != n_records:
+        raise ValueError(
+            "Existing interventions lack matching treatment_started_at values in "
+            "the feature and extra_data; reset the load instance or backfill "
+            "extra_data from the treatment_started_at feature before resuming"
+        )
 
 
 def main(argv=None):
@@ -807,16 +1002,9 @@ def main(argv=None):
     # Preserve the starting population without creating an empty observation.
     write_run_information(args.output, {"starting_rows": starting})
     if starting:
-        annotated = ln.Record.filter(
-            type=intervention,
-            is_type=False,
-            values_json__feature=features["treatment_started_at"],
-        ).count()
-        if annotated != starting:
-            raise ValueError(
-                "Existing interventions lack treatment_started_at; reset the load instance "
-                "or backfill that feature before resuming this workload"
-            )
+        _validate_treatment_timestamps(
+            intervention, features["treatment_started_at"], starting
+        )
     if "existing_rows" in params and params["existing_rows"] != starting:
         raise ValueError(
             f"Configured existing_rows differs from detected count {starting}"
@@ -873,7 +1061,7 @@ def main(argv=None):
             metadata,
             timestamped=True,
             timestamp_before="_n_rows_",
-        ):
+        ) as directory:
             _insert_rows(
                 intervention,
                 pools,
@@ -930,7 +1118,15 @@ def main(argv=None):
                 cwd=ROOT,
                 check=True,
             )
-            query_at({**params, "n_rows": target})
+            query_statuses = query_at({**params, "n_rows": target})
+            (directory / "README.md").write_text(
+                observation_notes(
+                    target,
+                    starting,
+                    {path.name for path in directory.iterdir()},
+                    query_statuses=query_statuses,
+                )
+            )
         print(f"Published observation for {target:_} records", flush=True)
 
 

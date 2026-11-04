@@ -9,17 +9,40 @@ import sqlparse
 
 LOOKUP_CALLS = {
     "interventions_by_gene_protocol_time": (
-        "cohort = (ln.Record.filter(type=intervention, is_type=False)\n"
+        "(ln.Record.filter(type=intervention, is_type=False)\n"
         '    .filter(gene_feature == gene, protocol=query_settings["query_protocol"],\n'
         "            treatment_started_at__gte=start, treatment_started_at__lt=end)\n"
-        '    .order_by(-timestamp_feature, "-uid"))\n'
-        'selected_uids = list(cohort.values_list("uid", flat=True)[:100])\n'
-        "(ln.Record.filter(uid__in=selected_uids)\n"
-        '    .order_by(-timestamp_feature, "-uid").to_dataframe(include="features"))'
+        "    .order_by().count())"
     ),
     "uid_lookup": "ln.Record.filter(uid=uid).one_or_none()",
     "uid_with_features": 'ln.Record.filter(uid=uid).to_dataframe(include="features")',
+    "uid_with_features_atomic": (
+        "with transaction.atomic(using=ln.Record.objects.db):\n"
+        '    ln.Record.filter(uid=uid).to_dataframe(include="features")'
+    ),
+    "uid_with_features_raw": (
+        "# One parameterized SQL query; scalar JSON features only.\n"
+        "with connections[ln.Record.objects.db].cursor() as cursor:\n"
+        "    cursor.execute(sql, [uid])\n"
+        "    values = cursor.fetchall()"
+    ),
     "uid_batch_with_features": 'ln.Record.filter(uid__in=uids).to_dataframe(include="features")',
+    "interventions_by_protocol": (
+        "(ln.Record.filter(type=intervention, is_type=False)\n"
+        '    .filter(protocol=query_settings["query_protocol"])\n'
+        "    .order_by().count())"
+    ),
+    "interventions_by_treatment_window": (
+        "(ln.Record.filter(type=intervention, is_type=False)\n"
+        "    .filter(treatment_started_at__gte=start, treatment_started_at__lt=end)\n"
+        "    .order_by().count())"
+    ),
+    "interventions_by_gene_join": (
+        "(QuerySet(model=ln.Record, using=ln.Record.objects.db).filter(\n"
+        "    type=intervention, is_type=False,\n"
+        "    values_record__feature=gene_feature, values_record__value=gene)\n"
+        "    .order_by().count())"
+    ),
     "recent_by_treatment_started_at": (
         "list(ln.Record.filter(type=intervention, is_type=False)\n"
         '    .order_by(-timestamp_feature, "-uid")[:100])\n'
@@ -29,9 +52,13 @@ LOOKUP_CALLS = {
         "list(ln.Record.filter(type=intervention, is_type=False)\n"
         '    .order_by("-created_at", "-uid")[:100])'
     ),
+    "recent_by_extra_data_treatment_started_at": (
+        "list(ln.Record.filter(type=intervention, is_type=False)\n"
+        '    .order_by("-extra_data__treatment_started_at", "-uid")[:100])'
+    ),
     "interventions_by_gene": (
-        "list(ln.Record.filter(type=intervention, is_type=False).filter(gene_feature == gene)\n"
-        '    .order_by("-created_at", "-uid")[:100])'
+        "(ln.Record.filter(type=intervention, is_type=False).filter(gene_feature == gene)\n"
+        "    .order_by().count())"
     ),
 }
 
@@ -57,8 +84,11 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
         (
             "<p>These data SELECT statements were captured by replaying "
             "each lookup after its timed repetitions. Each statement is paired with "
-            "its PostgreSQL EXPLAIN ANALYZE plan, including buffer statistics. "
-            "Diagnostic replays are outside the lookup latency measurements.</p>"
+            "its PostgreSQL EXPLAIN ANALYZE VERBOSE plan, including buffer statistics. "
+            "Both JSON and the text output equivalent to Django's "
+            "explain(analyze=True, verbose=True, buffers=True) are saved. "
+            "These formats are collected in separate executions. "
+            "Diagnostic replays are outside the lookup latency measurements. Queries skipped after five failures are not replayed; see query_errors.parquet and query_status.parquet.</p>"
         ),
         (
             "<p>The benchmark queries are Python API operations, not necessarily "
@@ -66,8 +96,9 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
             "to discover feature annotations and fetch values and linked records. "
             "Each section below shows one diagnostic replay of that operation; "
             "the timed repetitions are not repeated in this report. Statements run "
-            "separately. The EXPLAIN table sums their plan execution times; the "
-            "lookup latency tables time the complete Python operation. Authentication "
+            "separately, inside an atomic context for the atomic lookup. The EXPLAIN "
+            "table sums JSON plan execution times; the "
+            "query_timings table times successful attempts of the complete Python operation. Authentication "
             "token calls and transaction-control statements are excluded.</p>"
         ),
         "<nav>"
@@ -81,6 +112,19 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
         parts.append(
             f'<section id="query-{query_index}"><h2>{escape(query["query_name"])}</h2>'
         )
+        if query.get("raw_sql"):
+            parts.extend(
+                [
+                    "<h3>Raw SQL string (sql)</h3>",
+                    _code(
+                        sqlparse.format(
+                            query["raw_sql"], reindent=True, keyword_case="upper"
+                        ),
+                        "sql",
+                    ),
+                    "<p>The %s placeholder is bound to uid by cursor.execute below.</p>",
+                ]
+            )
         if query["query_name"] in LOOKUP_CALLS:
             parts.extend(
                 [
@@ -98,7 +142,9 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
         if query.get("error"):
             parts.extend(
                 [
-                    "<p>Diagnostic collection failed:</p>",
+                    "<p>Query skipped:</p>"
+                    if query.get("skipped")
+                    else "<p>Diagnostic collection failed:</p>",
                     _code(query["error"], "text"),
                     "</section>",
                 ]
@@ -134,6 +180,15 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
                     "<p>Fallback record-filter plan; this is not the complete lookup. "
                     "The corresponding SQL could not be captured.</p>"
                 )
+            if statement.get("explain_text"):
+                parts.extend(
+                    [
+                        "<h5>EXPLAIN ANALYZE VERBOSE (text)</h5>",
+                        _code(statement["explain_text"], "text"),
+                    ]
+                )
+            else:
+                parts.append("<p>Text EXPLAIN was unavailable for this statement.</p>")
             if statement["plan"] is None:
                 parts.append(
                     "<p>EXPLAIN was unavailable for this captured statement.</p>"
@@ -141,7 +196,7 @@ def render_explain_report(queries: list[dict], n_rows: int) -> str:
             else:
                 parts.extend(
                     [
-                        "<details open><summary>Execution plan</summary>",
+                        "<details><summary>Structured execution plan (JSON)</summary>",
                         _code(json.dumps(statement["plan"], indent=2), "json"),
                         "</details>",
                     ]

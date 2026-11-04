@@ -10,6 +10,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import lamindb as ln
 import sqlparse
@@ -114,25 +115,50 @@ def explain_lookup(
     timer. If its statements cannot be captured, the record filter alone is
     explained, which is the plan the archived benchmark recorded.
     """
+    from django.db import transaction
+
     statements = _record_selects(replay)
-    captured = [(sql, _explain_sql(sql)) for sql in statements]
-    explained = [(sql, plan) for sql, plan in captured if plan is not None]
-    plans = [plan for _sql, plan in explained]
+    context = (
+        transaction.atomic(using=ln.Record.objects.db)
+        if query_name == "uid_with_features_atomic"
+        else nullcontext()
+    )
+    with context:
+        captured = [
+            {
+                "sql": sql,
+                "plan": _explain_sql(sql),
+                "explain_text": _explain_sql(sql, format="text"),
+                "source": "lookup",
+            }
+            for sql in statements
+        ]
+    explained = [item for item in captured if item["plan"] is not None]
+    plans = [item["plan"] for item in explained]
     source = "lookup"
     if not plans:
         fallback = _explain_queryset(query_name, uids)
         plans = [fallback] if fallback is not None else []
         source = "record_filter"
+        captured.append(
+            {
+                "sql": None,
+                "plan": fallback,
+                "explain_text": _explain_queryset(query_name, uids, format="text"),
+                "source": source,
+            }
+        )
     facts = _aggregate(plans, source)
     # Keep one SQL example and one complete replay's plans in the artifact body.
     # The fallback plan has no captured SQL; do not label it as an actual lookup.
-    facts["sql"] = explained[0][0] if explained else ""
+    facts["sql"] = explained[0]["sql"] if explained else ""
     facts["explain_analyze"] = json.dumps(plans, indent=2)
-    facts["statements"] = [
-        {"sql": sql, "plan": plan, "source": "lookup"} for sql, plan in captured
-    ]
-    if source == "record_filter":
-        facts["statements"].append({"sql": None, "plan": plans[0], "source": source})
+    facts["explain_text"] = "\n\n".join(
+        f"Statement {index} ({item['source']})\n{item['explain_text']}"
+        for index, item in enumerate(captured, start=1)
+        if item["explain_text"] is not None
+    )
+    facts["statements"] = captured
     return facts
 
 
@@ -240,18 +266,35 @@ def _select_statements(sql: str) -> list[str]:
     return statements
 
 
-def _explain_sql(sql: str) -> dict | None:
+def _explain_sql(sql: str, *, format: str = "json") -> dict | str | None:
+    from django.db import connections, transaction
+
+    if format not in {"json", "text"}:
+        raise ValueError(f"Unsupported EXPLAIN format: {format}")
     statement = sql.strip().rstrip(";").replace("%", "%%")
+    connection = connections[ln.Record.objects.db]
+    # A failed diagnostic must not poison the other plans in the atomic lookup.
+    context = (
+        transaction.atomic(using=connection.alias)
+        if connection.in_atomic_block
+        else nullcontext()
+    )
     try:
-        with _cursor() as cur:
-            cur.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}")
+        with context, _cursor() as cur:
+            cur.execute(
+                f"EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT {format.upper()}) {statement}"
+            )
+            if format == "text":
+                return "\n".join(str(row[0]) for row in cur.fetchall())
             raw = cur.fetchone()[0]
     except Exception:  # noqa: BLE001 — best-effort diagnostics across database drivers
         return None
     return _plan_root(raw)
 
 
-def _explain_queryset(query_name: str, uids: list[str]) -> dict | None:
+def _explain_queryset(
+    query_name: str, uids: list[str], *, format: str = "json"
+) -> dict | str | None:
     if not uids:
         return None
     query = (
@@ -260,10 +303,10 @@ def _explain_queryset(query_name: str, uids: list[str]) -> dict | None:
         else ln.Record.filter(uid=uids[0])
     )
     try:
-        raw = query.explain(analyze=True, buffers=True, format="json")
+        raw = query.explain(analyze=True, verbose=True, buffers=True, format=format)
     except Exception:  # noqa: BLE001 — best-effort diagnostics across database drivers
         return None
-    return _plan_root(raw)
+    return raw if format == "text" else _plan_root(raw)
 
 
 def _plan_root(raw: object) -> dict | None:

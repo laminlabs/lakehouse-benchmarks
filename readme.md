@@ -268,13 +268,14 @@ Under each experiment page:
 - `runs`: one record per execution, created before the child starts. Effective
   config values and published run information are feature columns. `environment`
   is `local` or `modal`, set by the parent. Each row links its Lamin run and
-  transform. `succeeded` stays false until the child exits zero and uploads finish.
+  transform. Its `observations` field links its completed measurement records.
+  `succeeded` stays false until the child exits zero and uploads finish.
 - `observations`: one record per published observation, linking its measurements.
   The first column, `observation`, links to the row's own record, followed by
   `recorded_at`. The run record does not duplicate observation artifact links.
 - `analysis`: plots and summary tables produced by separately run analysis scripts.
 
-`run_uid`, `started_at`, `succeeded`, `environment`, and `artifact` are managed by
+`run_uid`, `started_at`, `succeeded`, `environment`, `observations`, and `artifact` are managed by
 the parent and cannot be supplied as config/run-info parameters. The config keys
 `name` and `experiment` select runner behavior rather than run-sheet columns.
 The environment is also saved in `Run.extra_data["environment"]`; Modal region,
@@ -386,8 +387,9 @@ For each milestone, the child inserts up to that population, refreshes planner
 statistics with `ANALYZE`, runs queries, and publishes an observation named like
 `record_scalability_2026-10-25T08:30:00Z_n_rows_10_000`. The timestamp is
 the observation's completion time in UTC, at second precision. Maintenance runs in a dedicated subprocess so elevated
-credentials and Django state do not leak into query timing. There is no README
-in record scalability observations.
+credentials and Django state do not leak into query timing. Each observation's
+README becomes its record notes, grouping the available files and explaining
+their contents and how to interpret the measurements.
 
 Each milestone contains all insert timing rows collected since this execution
 started, query repetition and EXPLAIN tables, health, and one
@@ -397,19 +399,26 @@ insert tables overlap: analysis must use the latest completed snapshot for a
 run rather than concatenate its milestone snapshots. A later run's insertion
 history starts anew at its detected population.
 
-In addition to the three UID lookups, each milestone times the latest 100
-interventions ordered by the UTC `treatment_started_at` feature and by the native
-`created_at` field. A sixth query returns the latest 100 interventions linked to
-`query_gene` (default `gene_000`); the target must exist in the configured gene
-catalog, and fewer than 100 matches are valid. A seventh query combines this gene
-with `query_protocol` and a fixed treatment-date window, orders by newest treatment,
-and returns up to 100 interventions with all features. Its defaults are
-`protocol_B` and `2025-01-01T00:00:00Z <= treatment_started_at < 2025-07-01T00:00:00Z`;
-see the full example config for configurable bounds. All seven operations use
-`n_repetitions`. Existing populations
-without the treatment timestamp must be reset or backfilled before resuming.
-`query_plans.html` shows each Python call, its complete formatted data-SELECT
-list, and matching plans; `explain.parquet` combines diagnostics for all seven.
+Each milestone measures UID lookups (including atomic and raw SQL variants),
+sorting by a native field, an `extra_data` timestamp and a feature, simple
+protocol/time filters, gene queries through both Lamin and direct Django joins,
+and combined gene/protocol/time filtering. All five filter/join queries count
+the complete matching set without ordering or limits. All operations target
+`n_repetitions` successful samples. The feature and `extra_data` treatment timestamps must match
+before an existing population can be resumed. Insertions retain failure reasons
+and attempt histories; a batch stops the run on its fifth failed attempt.
+Timed queries also have a five-failure budget per query type and milestone, then
+skip remaining repetitions and diagnostic replay while other queries continue.
+Successful timings share `query_timings.parquet` with a `query_name` column;
+`query_errors.parquet` and `query_status.parquet` record failures and coverage.
+Failed attempts, retry waits and connection recovery are excluded from successful
+query latency; insertion latency includes its retries. Analyses support both
+this layout and historical per-query artifacts.
+`query_plans.html` and `explain.parquet` contain captured SQL plus JSON and
+rendered `EXPLAIN ANALYZE VERBOSE` plans. See the
+[record scalability notes](experiments/record_scalability/README.md) for the
+complete query list, file groups, and the split between runs, observations,
+and analyses.
 
 ## Provenance and Modal
 

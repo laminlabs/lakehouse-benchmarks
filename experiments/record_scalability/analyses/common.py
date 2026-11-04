@@ -188,13 +188,23 @@ def save_analysis(
         f"- [Source benchmark run record](https://lamin.ai/{instance}/record/{source.uid})\n"
         f"- [Source benchmark execution](https://lamin.ai/{instance}/run/{source.run.uid})\n"
     )
+    files = (
+        "\n\n## Files\n\nOpen the **artifact** field or Artifacts tab for these outputs.\n\n"
+        "| File | Contents |\n| --- | --- |\n"
+        f"| `{name}.parquet` | Derived measurements and summary statistics used by this analysis. |\n"
+        f"| `{name}.svg` | Scalable version of the plot. |\n"
+        f"| `{name}.png` | Raster preview of the same plot. |\n"
+        + "".join(
+            f"| `{path.name}` | {description} |\n" for path, description in extra_files
+        )
+    )
     record = record_analysis(
         source.type.type,
         outputs,
         instance=instance,
         title=title,
         description=description,
-        notes=notes + links,
+        notes=notes + files + links,
     )
     for artifact in outputs:
         print(f"artifact: https://lamin.ai/{instance}/artifact/{artifact.uid}")

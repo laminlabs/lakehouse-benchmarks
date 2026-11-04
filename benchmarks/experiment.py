@@ -70,7 +70,11 @@ EXCLUDED_COLUMN_KEYS = {
     "load_instance",
     "failed",
 }
-RESERVED_CONFIG_KEYS = {RUN_UID, *(name for name, *_rest in RUN_FEATURES)}
+RESERVED_CONFIG_KEYS = {
+    RUN_UID,
+    OBSERVATIONS_TYPE,
+    *(name for name, *_rest in RUN_FEATURES),
+}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -367,6 +371,7 @@ def ensure_run_schema(
         extra_key="run_index_feature_uid",
     )
     features.update(run_metadata_features())
+    features[OBSERVATIONS_TYPE] = ensure_run_observations_feature(frame.type)
     schema = frame.schema
     if schema is None:
         schema = ln.Schema(
@@ -478,7 +483,27 @@ def ensure_runs_frame(experiment: ln.Record) -> ln.Record:
     """The runs sheet under the experiment page."""
     _detach_legacy_run_schema(experiment)
     runs = ensure_type(RUNS_TYPE, type_record=experiment)
+    set_notes(
+        runs,
+        "One record per benchmark execution, with its configuration and status. "
+        "Open a run's **observations** field to find its completed measurements. "
+        "Derived plots and summaries live in the experiment's **analysis** records.",
+    )
     return _set_description(runs, f"Benchmark runs of {experiment.name}.")
+
+
+def ensure_run_observations_feature(experiment: ln.Record) -> ln.Feature:
+    """The forward navigation field from an execution to its observations."""
+    frame = ensure_type(OBSERVATIONS_TYPE, type_record=experiment)
+    scope = ensure_feature_type(f"{experiment.name} observation links")
+    feature = ln.Feature.filter(
+        name=OBSERVATIONS_TYPE, type=scope, is_type=False
+    ).one_or_none()
+    if feature is None:
+        feature = ln.Feature(
+            name=OBSERVATIONS_TYPE, dtype=list[frame], type=scope
+        ).save()
+    return feature
 
 
 def ensure_analysis_index(frame: ln.Record, experiment_name: str) -> ln.Feature:
@@ -496,6 +521,13 @@ def ensure_analysis_frame(experiment: ln.Record) -> ln.Record:
     """A sheet, not a page: each analysis is one row that links its artifacts."""
     frame = ensure_type(ANALYSIS_TYPE, type_record=experiment)
     frame = _set_description(frame, f"Analyses of {experiment.name}.")
+    set_notes(
+        frame,
+        "Derived plots and summary tables produced by separate analysis executions. "
+        "Each record explains its method and links its output files. "
+        "Source measurements belong to the benchmark runs and observations; "
+        "the analysis has its own execution provenance.",
+    )
     index = ensure_analysis_index(frame, experiment.name)
     title = ensure_described_feature("title", "str", str, "Title of the analysis.")
     metadata = run_metadata_features()
@@ -611,17 +643,30 @@ def record_run(
             changed = True
         if changed:
             record.save()
-        record.features.set_values(values)
+        # Preserve observation links as the parent refreshes status and run info.
+        record.features.update_values(values)
     record.transforms.add(run.transform)
     record.runs.add(run)
     if not runs.input_of_runs.filter(pk=run.pk).exists():
         runs.input_of_runs.add(run)
     _link_run_artifacts(record, features["artifact"], artifacts)
+    set_notes(
+        record,
+        f"One execution of the {experiment.name} benchmark. "
+        "Open the **observations** field for its completed measurements and files.",
+    )
     return record
 
 
 def ensure_observation_frame(experiment: ln.Record) -> ln.Record:
     frame = ensure_type(OBSERVATIONS_TYPE, type_record=experiment)
+    set_notes(
+        frame,
+        "Completed measurement snapshots from benchmark executions. "
+        "Each record belongs to one benchmark run. "
+        "Open **observation** to read its file guide, **experiment_run** to return "
+        "to its parent run, or **artifact** to find its measurement files.",
+    )
     metadata = run_metadata_features()
     run_type = ensure_runs_frame(experiment)
     scope = ensure_feature_type(f"{experiment.name} observation links")
@@ -666,6 +711,21 @@ def ensure_observation_frame(experiment: ln.Record) -> ln.Record:
         schema._aux = {**aux, "af": {**config, "2": order}}
         schema.save(update_fields=["_aux"])
     return frame
+
+
+def _link_run_observation(run_record: ln.Record, observation: ln.Record) -> None:
+    feature = run_record.type.schema.members.get(name=OBSERVATIONS_TYPE)
+    observations = [
+        link.value
+        for link in run_record.values_record.filter(feature=feature)
+        .select_related("value")
+        .order_by("id")
+    ]
+    if observation not in observations:
+        observations.append(observation)
+    # update_values validates the complete row, including its required name
+    # index. add_values validates only the new values and misses that index.
+    run_record.features.update_values({feature: observations})
 
 
 def record_observation(
@@ -721,6 +781,7 @@ def record_observation(
     # the observation's Artifacts tab, rather than just its direct file links.
     _link_run_artifacts(record, members["artifact"], artifacts)
     set_notes(record, notes)
+    _link_run_observation(run_record, record)
     return record
 
 
